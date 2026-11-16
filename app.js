@@ -1778,11 +1778,13 @@ if ('launchQueue' in window) {
   window.addEventListener('load', () => setTimeout(async () => {
     try {
       await reloadDirs(); await GAL.ready;
-      const rows = (await takePending()).filter(r => r && Date.now() - r.t < 5 * 60 * 1000);
+      /* Chỉ mở ảnh khi trang được mở bằng ?handoff=...; tải lại bình thường thì bỏ hàng đợi cũ (launch_handler navigate-existing cũng đi qua đường này) */
+      const wants = /[?&]handoff=/.test(location.search);
+      const rows = (await takePending()).filter(r => wants && r && Date.now() - r.t < 5 * 60 * 1000);
       const items = rows.flatMap(r => r.items || []);
       if (rows.length) { try { const ack = new BroadcastChannel('photos-handoff'); rows.forEach(r => r.id && ack.postMessage({ type: 'ack', id: r.id })); setTimeout(() => ack.close(), 500); } catch (e) { /* bỏ qua */ } }
       if (items.length) await openItems(items, false);
-      if (/[?&]handoff=1/.test(location.search)) history.replaceState(null, '', location.pathname);
+      if (wants) history.replaceState(null, '', location.pathname);
     } catch (e) { /* bỏ qua */ }
   }, 500));
 })();
