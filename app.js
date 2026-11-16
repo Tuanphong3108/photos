@@ -933,10 +933,16 @@ const thumbs = new WeakMap();
 const SKIP_DIR = /^(\.|\$RECYCLE\.BIN$|System Volume Information$|node_modules$)/i;
 const gal = $('#gallery'), galGrid = $('#galGrid');
 
-async function walk(dh, root, path, out, depth = 0) {
+/* others: các gốc theo dõi khác; thư mục con trùng với một gốc khác sẽ bỏ qua (gốc đó tự quét) để không bị trùng ảnh */
+async function walk(dh, root, path, out, depth = 0, others = []) {
   for await (const h of dh.values()) {
     if (h.kind === 'file') { const v = isVidName(h.name); if (v || isImgName(h.name)) out.push({ handle: h, name: h.name, dir: dh, root, path: [...path, h.name], vid: v }); }
-    else if (depth < 10 && !SKIP_DIR.test(h.name)) { try { await walk(h, root, [...path, h.name], out, depth + 1); } catch (e) { /* bỏ qua thư mục không đọc được */ } }
+    else if (depth < 10 && !SKIP_DIR.test(h.name)) {
+      let dup = false;
+      for (const o of others) { try { if (await o.isSameEntry(h)) { dup = true; break; } } catch (e) { /* bỏ qua */ } }
+      if (dup) continue;
+      try { await walk(h, root, [...path, h.name], out, depth + 1, others); } catch (e) { /* bỏ qua thư mục không đọc được */ }
+    }
   }
 }
 async function statAll(items) {
@@ -1001,7 +1007,7 @@ function refreshGallery(ask) {
     const out = [];
     for (const d of GAL.dirs) {
       d.ok = await dirPerm(d.handle, ask);
-      if (d.ok) { try { await walk(d.handle, d.handle, [], out); } catch (e) { d.ok = false; } }
+      if (d.ok) { try { await walk(d.handle, d.handle, [], out, 0, GAL.dirs.filter(x => x !== d).map(x => x.handle)); } catch (e) { d.ok = false; } }
     }
     await statAll(out);
     if (tok !== GAL.tok) return;
@@ -1693,6 +1699,93 @@ if ('launchQueue' in window) {
     else { S.files = [{ name: hs[0].name }]; S.idx = 0; showError('ERR_UNSUPPORTED_TYPE', hs[0].name); }
   });
 }
+
+/* ---- Nhận ảnh từ app khác cùng origin (Camera): mở thẳng ảnh đó, phóng to luôn ----
+   Cách 1 (Photos đang mở): BroadcastChannel 'photos-handoff' nhận {type:'open', id, items:[handle|File]}, trả {type:'ack', id}.
+   Cách 2 (Photos chưa mở): Camera lưu vào IndexedDB 'photos-handoff' rồi mở ?handoff=1; trang này đọc và xóa khi khởi động.
+   {type:'dirs-changed'}: Camera vừa thêm thư mục theo dõi mới → nạp lại danh sách thư mục.
+   ?handoff=focus: chỉ để đưa cửa sổ Photos (PWA) đang mở lên trước. */
+(function () {
+  try { if (matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: window-controls-overlay)').matches) localStorage.setItem('photos_pwa', '1'); } catch (e) { /* bỏ qua */ }
+  let retry = null;
+  async function toList(items, ask) {
+    const list = []; let denied = false;
+    for (const h of items) {
+      try {
+        if (h && h.kind === 'file') {
+          if (h.queryPermission && (await h.queryPermission({ mode: 'read' })) !== 'granted') {
+            if (!ask || (await h.requestPermission({ mode: 'read' })) !== 'granted') { denied = true; continue; }
+          }
+          if (isImgName(h.name)) list.push({ handle: h, name: h.name });
+        } else if (h instanceof File && isImgFile(h)) list.push({ file: h, name: h.name });
+      } catch (e) { denied = true; }
+    }
+    return { list: list.sort(natural), denied };
+  }
+  async function openItems(items, ask) {
+    const { list, denied } = await toList(items, ask);
+    if (list.length) {
+      if (S.H.length && !(await confirmDiscard())) return;
+      S.H = []; openList(list);
+      if (list[0].handle) adoptLaunch(list[0], list);
+    } else if (denied) {
+      toast('Bấm vào bất kỳ đâu để cấp quyền đọc ảnh từ Camera');
+      if (retry) document.removeEventListener('click', retry);
+      retry = () => { retry = null; openItems(items, true).catch(() => toast('Không đọc được ảnh từ Camera')); };
+      document.addEventListener('click', retry, { once: true });
+    }
+  }
+  async function reloadDirs() {
+    try {
+      const rows = await idb.all(), old = GAL.dirs;
+      GAL.dirs = rows.map(r => old.find(d => d.id === r.id) || { id: r.id, handle: r.handle, ok: null });
+      const changed = old.length !== GAL.dirs.length || GAL.dirs.some(d => !old.includes(d));
+      if (changed) { GAL.dirty = true; if (app.dataset.state === 'gallery') refreshGallery(); }
+    } catch (e) { /* bỏ qua */ }
+  }
+  try {
+    const bc = new BroadcastChannel('photos-handoff');
+    const probe = /[?&]handoff=focus/.test(location.search);
+    if (probe) {
+      const pid = 'p' + Date.now(), pc = new BroadcastChannel('photos-handoff');
+      pc.onmessage = e => { if (e.data && e.data.type === 'pong' && e.data.id === pid) { try { window.close(); } catch (err) { /* bỏ qua */ } } };
+      pc.postMessage({ type: 'ping', id: pid });
+      setTimeout(() => { pc.close(); history.replaceState(null, '', location.pathname); }, 1500);
+    }
+    bc.onmessage = e => {
+      const d = e.data; if (!d) return;
+      if (d.type === 'ping' && !probe) { window.focus(); bc.postMessage({ type: 'pong', id: d.id }); return; }
+      if (d.type === 'dirs-changed') { reloadDirs(); return; }
+      if (d.type !== 'open' || !Array.isArray(d.items)) return;
+      try { if (localStorage.getItem('photos_handoff_seen') === d.id) return; localStorage.setItem('photos_handoff_seen', d.id); } catch (err) { /* bỏ qua */ }
+      bc.postMessage({ type: 'ack', id: d.id });
+      window.focus();
+      openItems(d.items, false);
+    };
+  } catch (e) { /* không có BroadcastChannel: dùng IndexedDB */ }
+  async function takePending() {
+    const db = await new Promise((res, rej) => {
+      const r = indexedDB.open('photos-handoff', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('queue', { autoIncrement: true });
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    });
+    return new Promise((res, rej) => {
+      const t = db.transaction('queue', 'readwrite'), st = t.objectStore('queue'), rq = st.getAll();
+      rq.onsuccess = () => { st.clear(); };
+      t.oncomplete = () => { db.close(); res(rq.result || []); }; t.onerror = t.onabort = () => rej(t.error);
+    });
+  }
+  window.addEventListener('load', () => setTimeout(async () => {
+    try {
+      await reloadDirs(); await GAL.ready;
+      const rows = (await takePending()).filter(r => r && Date.now() - r.t < 5 * 60 * 1000);
+      const items = rows.flatMap(r => r.items || []);
+      if (rows.length) { try { const ack = new BroadcastChannel('photos-handoff'); rows.forEach(r => r.id && ack.postMessage({ type: 'ack', id: r.id })); setTimeout(() => ack.close(), 500); } catch (e) { /* bỏ qua */ } }
+      if (items.length) await openItems(items, false);
+      if (/[?&]handoff=1/.test(location.search)) history.replaceState(null, '', location.pathname);
+    } catch (e) { /* bỏ qua */ }
+  }, 500));
+})();
 
 /* ============================================================
    Thông tin ảnh + EXIF
