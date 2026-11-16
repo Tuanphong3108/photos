@@ -1483,10 +1483,15 @@ async function addDir() {
   catch (e) { if (e.name !== 'AbortError') toast('Không thể mở thư mục'); return false; }
   return addDirHandle(dh);
 }
+/* Báo cho Camera (cùng origin) biết danh sách thư mục theo dõi vừa đổi để nó đồng bộ */
+function notifyDirs(what, id) {
+  try { const c = new BroadcastChannel('photos-handoff'); c.postMessage({ type: 'dirs-changed', src: 'photos', what, id }); setTimeout(() => c.close(), 500); } catch (e) { /* bỏ qua */ }
+}
 async function addDirHandle(dh) {
   for (const d of GAL.dirs) { try { if (await d.handle.isSameEntry(dh)) { toast('Thư mục này đã được theo dõi'); return 'dup'; } } catch (e) { /* bỏ qua */ } }
   let id; try { id = await idb.add(dh); } catch (e) { id = Date.now(); }
   GAL.dirs.push({ id, handle: dh, ok: true });
+  notifyDirs('added', id);
   toast('Đã thêm thư mục “' + dh.name + '”');
   return 'added';
 }
@@ -1521,6 +1526,7 @@ function manageDirs() {
     const id = +b.dataset.id;
     try { await idb.del(id); } catch (err) { /* bỏ qua */ }
     GAL.dirs = GAL.dirs.filter(d => d.id !== id);
+    notifyDirs('removed', id);
     refreshGallery(); draw();
   };
 }
@@ -1716,8 +1722,8 @@ if ('launchQueue' in window) {
           if (h.queryPermission && (await h.queryPermission({ mode: 'read' })) !== 'granted') {
             if (!ask || (await h.requestPermission({ mode: 'read' })) !== 'granted') { denied = true; continue; }
           }
-          if (isImgName(h.name)) list.push({ handle: h, name: h.name });
-        } else if (h instanceof File && isImgFile(h)) list.push({ file: h, name: h.name });
+          if (isImgName(h.name) || isVidName(h.name)) list.push({ handle: h, name: h.name });
+        } else if (h instanceof File && (isImgFile(h) || isVidName(h.name))) list.push({ file: h, name: h.name });
       } catch (e) { denied = true; }
     }
     return { list: list.sort(natural), denied };
