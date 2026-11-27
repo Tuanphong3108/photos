@@ -739,7 +739,20 @@ async function openIndex(i, force) {
   const token = ++S.token, f = S.files[i];
   S.idx = i; S.exif = null;
   if (S.tool === 'draw') setTool('');
-  if (isVidName(f.name)) { if (S.animUrl) { URL.revokeObjectURL(S.animUrl); S.animUrl = ''; gifImg.removeAttribute('src'); } S.anim = false; showError('ERR_VIDEO', f.name); return; }
+  if (isVidName(f.name)) {
+    if (S.animUrl) { URL.revokeObjectURL(S.animUrl); S.animUrl = ''; gifImg.removeAttribute('src'); }
+    S.anim = false; showError('ERR_VIDEO', f.name);
+    (async () => {
+      try {
+        const raw = f.file || (f.handle && await f.handle.getFile());
+        if (!raw || token !== S.token) return;
+        f.file = raw;
+        const m = await readMp4Meta(raw);
+        if (token === S.token && m) { S.exif = m; updateInfo(); }
+      } catch (e) { /* bỏ qua */ }
+    })();
+    return;
+  }
   setState('loading'); updateUI();
   let file;
   try { file = f.handle ? await f.handle.getFile() : f.file; f.file = file; }
@@ -1372,12 +1385,29 @@ async function renameItemDialog(it) {
   if (r === 'ok' && v != null) await renameFile(it, v);
 }
 async function infoItemDialog(it) {
-  let file = null, dims = '';
-  try { file = await it.handle.getFile(); const bm = await createImageBitmap(file); dims = `${bm.width} × ${bm.height} px`; bm.close(); } catch (e) { /* bỏ qua */ }
+  let file = null, dims = '', meta = null;
+  try {
+    file = await it.handle.getFile();
+    if (isVidName(it.name)) meta = await readMp4Meta(file);
+    else {
+      meta = await readExif(file);
+      const bm = await createImageBitmap(file); dims = `${bm.width} × ${bm.height} px`; bm.close();
+    }
+  } catch (e) { /* bỏ qua */ }
   const rows = [['Tên', it.name], ['Thư mục', [it.root && it.root.name, ...(it.path || []).slice(0, -1)].filter(Boolean).join(' / ')],
     ['Loại', file && (file.type || '')], ['Dung lượng', file && fmtSize(file.size)], ['Ngày sửa đổi', file && file.lastModified ? new Date(file.lastModified).toLocaleString(I18N.locale) : ''], ['Kích thước', dims]]
     .filter(r => r[1]);
-  dialog('Thông tin ảnh', `<dl class="kv">${rows.map(r => `<dt>${r[0]}</dt><dd>${esc(String(r[1]))}</dd>`).join('')}</dl>`, [{ label: 'Đóng', value: 'ok' }]);
+  if (meta && meta.gps) {
+    rows.push(['Tọa độ', fmtCoords(meta.gps)]);
+    if (isFinite(meta.gps.alt)) rows.push(['Độ cao', `${Math.round(meta.gps.alt)} m`]);
+  }
+  const p = dialog('Thông tin ảnh', `<dl class="kv">${rows.map(r => `<dt>${r[0]}</dt><dd>${esc(String(r[1]))}</dd>`).join('')}</dl>`, [{ label: 'Đóng', value: 'ok' }]);
+  if (meta && meta.gps) {
+    const body = $('#dlgBody');
+    body.appendChild(makeMapsBtn(meta.gps));
+    I18N.apply(body);
+  }
+  await p;
 }
 
 /* ---- Thanh cuộn tùy chỉnh (kéo hiện "Tháng ... năm ...") ---- */
@@ -1824,22 +1854,179 @@ function parseTiff(dv, base) {
   const u16 = o => dv.getUint16(base + o, le), u32 = o => dv.getUint32(base + o, le);
   const TS = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 };
   const readIfd = off => {
-    const m = {}; const n = u16(off);
+    const m = {};
+    if (!off || base + off + 2 > dv.byteLength) return m;
+    const n = u16(off);
     for (let i = 0; i < n; i++) {
-      const e = off + 2 + i * 12, tag = u16(e), type = u16(e + 2), cnt = u32(e + 4), sz = (TS[type] || 1) * cnt;
+      const e = off + 2 + i * 12;
+      if (base + e + 12 > dv.byteLength) break;
+      const tag = u16(e), type = u16(e + 2), cnt = u32(e + 4), sz = (TS[type] || 1) * cnt;
       const vo = sz > 4 ? u32(e + 8) : e + 8;
-      if (type === 2) { let s = ''; for (let k = 0; k < cnt - 1; k++) s += String.fromCharCode(dv.getUint8(base + vo + k)); m[tag] = s.trim(); }
+      if (base + vo + sz > dv.byteLength) continue;
+      if (type === 1) m[tag] = dv.getUint8(base + vo);
+      else if (type === 2) { let s = ''; for (let k = 0; k < cnt - 1; k++) s += String.fromCharCode(dv.getUint8(base + vo + k)); m[tag] = s.trim(); }
       else if (type === 3) m[tag] = u16(vo);
       else if (type === 4) m[tag] = u32(vo);
-      else if (type === 5) { const d = u32(vo + 4); m[tag] = d ? u32(vo) / d : 0; }
+      else if (type === 5) {
+        if (cnt === 1) { const d = u32(vo + 4); m[tag] = d ? u32(vo) / d : 0; }
+        else {
+          const arr = [];
+          for (let k = 0; k < cnt; k++) { const num = u32(vo + k * 8), den = u32(vo + k * 8 + 4); arr.push(den ? num / den : 0); }
+          m[tag] = arr;
+        }
+      }
     }
     return m;
   };
   const i0 = readIfd(u32(4)), ex = i0[0x8769] ? readIfd(i0[0x8769]) : {};
+  let gps = null;
+  if (i0[0x8825]) {
+    const g = readIfd(i0[0x8825]);
+    if (Array.isArray(g[0x0002]) && g[0x0002].length >= 3 && Array.isArray(g[0x0004]) && g[0x0004].length >= 3) {
+      let lat = g[0x0002][0] + g[0x0002][1] / 60 + g[0x0002][2] / 3600;
+      let lon = g[0x0004][0] + g[0x0004][1] / 60 + g[0x0004][2] / 3600;
+      if (g[0x0001] === 'S') lat = -lat;
+      if (g[0x0003] === 'W') lon = -lon;
+      if (isFinite(lat) && isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 && !(lat === 0 && lon === 0)) {
+        let alt = NaN;
+        if (typeof g[0x0006] === 'number' && isFinite(g[0x0006])) alt = g[0x0005] === 1 ? -g[0x0006] : g[0x0006];
+        gps = { lat, lon, alt };
+      }
+    }
+  }
   return {
     make: i0[0x010F], model: i0[0x0110], lens: ex[0xA434], date: ex[0x9003] || i0[0x0132],
-    exposure: ex[0x829A], fnum: ex[0x829D], iso: ex[0x8827], focal: ex[0x920A]
+    exposure: ex[0x829A], fnum: ex[0x829D], iso: ex[0x8827], focal: ex[0x920A], gps
   };
+}
+function parseIso6709(s) {
+  if (!s) return null;
+  const m = /^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?\/?$/.exec(String(s).trim());
+  if (!m) return null;
+  const lat = parseFloat(m[1]), lon = parseFloat(m[2]), alt = m[3] ? parseFloat(m[3]) : NaN;
+  if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0)) return null;
+  return { lat, lon, alt };
+}
+async function readMp4Meta(file) {
+  try {
+    if (!/\.(mp4|m4v|mov)$/i.test(file.name) && !/^video\/(mp4|quicktime)/i.test(file.type || '')) return null;
+    const dec = new TextDecoder('utf-8');
+    const parseBoxes = (u8, start, end) => {
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), list = [];
+      let off = start;
+      while (off + 8 <= end) {
+        let sz = dv.getUint32(off, false);
+        const type = String.fromCharCode(u8[off + 4], u8[off + 5], u8[off + 6], u8[off + 7]);
+        let hdr = 8;
+        if (sz === 1) { if (off + 16 > end) break; sz = dv.getUint32(off + 8, false) * 0x100000000 + dv.getUint32(off + 12, false); hdr = 16; }
+        else if (sz === 0) sz = end - off;
+        if (sz < hdr || off + sz > end) break;
+        list.push({ type, start: off, hdr, end: off + sz });
+        off += sz;
+      }
+      return list;
+    };
+    const scanSlice = async (from, to) => {
+      const u8 = new Uint8Array(await file.slice(from, to).arrayBuffer());
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      const out = {};
+      const scanMoov = (s, e) => {
+        for (const b of parseBoxes(u8, s, e)) {
+          if (b.type === 'meta') {
+            const kids = parseBoxes(u8, b.start + b.hdr + 4, b.end);
+            const keysBox = kids.find(k => k.type === 'keys');
+            const ilstBox = kids.find(k => k.type === 'ilst');
+            if (keysBox && ilstBox) {
+              const keys = [];
+              let p = keysBox.start + keysBox.hdr + 8;
+              const cnt = dv.getUint32(keysBox.start + keysBox.hdr + 4, false);
+              for (let i = 0; i < cnt && p + 8 <= keysBox.end; i++) {
+                const ksz = dv.getUint32(p, false);
+                if (ksz < 8 || p + ksz > keysBox.end) break;
+                keys.push(dec.decode(u8.subarray(p + 8, p + ksz)));
+                p += ksz;
+              }
+              for (const item of parseBoxes(u8, ilstBox.start + ilstBox.hdr, ilstBox.end)) {
+                const idx = dv.getUint32(item.start + 4, false) - 1;
+                const kname = keys[idx];
+                if (!kname) continue;
+                const dataBox = parseBoxes(u8, item.start + item.hdr, item.end).find(d => d.type === 'data');
+                if (!dataBox || dataBox.start + dataBox.hdr + 8 > dataBox.end) continue;
+                const val = dec.decode(u8.subarray(dataBox.start + dataBox.hdr + 8, dataBox.end)).trim();
+                if (kname === 'com.apple.quicktime.location.ISO6709') out.gps = out.gps || parseIso6709(val);
+                else if (kname === 'com.apple.quicktime.make') out.make = out.make || val;
+                else if (kname === 'com.apple.quicktime.model') out.model = out.model || val;
+                else if (kname === 'com.apple.quicktime.creationdate') out.date = out.date || val;
+              }
+            }
+          } else if (b.type === 'udta') {
+            for (const u of parseBoxes(u8, b.start + b.hdr, b.end)) {
+              if (u.type === '\u00A9xyz' && u.start + u.hdr + 4 <= u.end) {
+                const len = dv.getUint16(u.start + u.hdr, false);
+                const loc = dec.decode(u8.subarray(u.start + u.hdr + 4, Math.min(u.end, u.start + u.hdr + 4 + len)));
+                out.gps = out.gps || parseIso6709(loc);
+              }
+            }
+          }
+        }
+      };
+      for (const b of parseBoxes(u8, 0, u8.byteLength)) {
+        if (b.type === 'moov') scanMoov(b.start + b.hdr, b.end);
+      }
+      return (out.gps || out.make || out.model || out.date) ? out : null;
+    };
+    const head = await scanSlice(0, Math.min(file.size, 524288));
+    if (head) return head;
+    if (file.size > 524288) {
+      const tailStart = Math.max(0, file.size - 524288);
+      const u8 = new Uint8Array(await file.slice(tailStart, file.size).arrayBuffer());
+      // Tìm chữ ký box 'moov' ở cuối tệp (nếu video không phải faststart)
+      for (let i = 4; i + 4 < u8.length; i++) {
+        if (u8[i] === 0x6D && u8[i + 1] === 0x6F && u8[i + 2] === 0x6F && u8[i + 3] === 0x76) {
+          const r = await scanSlice(tailStart + i - 4, file.size);
+          if (r) return r;
+        }
+      }
+    }
+  } catch (e) { /* bỏ qua */ }
+  return null;
+}
+function fmtCoords(gps) {
+  const ns = gps.lat >= 0 ? 'N' : 'S', ew = gps.lon >= 0 ? 'E' : 'W';
+  return `${Math.abs(gps.lat).toFixed(6)}° ${ns}, ${Math.abs(gps.lon).toFixed(6)}° ${ew}`;
+}
+function mapsUrl(gps) {
+  return `https://www.google.com/maps/search/?api=1&query=${gps.lat.toFixed(6)},${gps.lon.toFixed(6)}`;
+}
+function makeMapsBtn(gps) {
+  const b = document.createElement('md-filled-tonal-button');
+  b.className = 'map-btn';
+  b.innerHTML = '<md-icon slot="icon"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5z"/></svg></md-icon>Mở trong Google Maps';
+  b.onclick = () => openLink(mapsUrl(gps));
+  return b;
+}
+function appendMetaInfo(dl, x) {
+  if (!x) return;
+  const grp = t => { const g = document.createElement('div'); g.className = 'grp'; g.textContent = t; dl.appendChild(g); };
+  const row = (t, v) => { if (v === undefined || v === null || v === '') return; const a = document.createElement('dt'), b = document.createElement('dd'); a.textContent = t; b.textContent = v; dl.append(a, b); };
+  if (x.make || x.model || x.lens || x.fnum || x.exposure || x.iso || x.focal || x.date) {
+    grp('Máy ảnh');
+    row('Hãng', x.make); row('Kiểu máy', x.model); row('Ống kính', x.lens);
+    row('Khẩu độ', x.fnum ? 'ƒ/' + (+x.fnum.toFixed(1)) : '');
+    row('Tốc độ màn trập', x.exposure ? (x.exposure < 1 ? `1/${Math.round(1 / x.exposure)} giây` : `${x.exposure} giây`) : '');
+    row('ISO', x.iso);
+    row('Tiêu cự', x.focal ? Math.round(x.focal) + ' mm' : '');
+    row('Ngày chụp', x.date ? x.date.replace(/^(\d{4}):(\d{2}):(\d{2})/, '$1-$2-$3').replace('T', ' ') : '');
+  }
+  if (x.gps) {
+    grp('Vị trí');
+    row('Tọa độ', fmtCoords(x.gps));
+    if (isFinite(x.gps.alt)) row('Độ cao', `${Math.round(x.gps.alt)} m`);
+    const dd = document.createElement('dd');
+    dd.className = 'map-dd';
+    dd.appendChild(makeMapsBtn(x.gps));
+    dl.appendChild(dd);
+  }
 }
 async function updateInfo() {
   const dl = $('#infoList'); dl.innerHTML = '';
@@ -1848,8 +2035,9 @@ async function updateInfo() {
     let raw = f.file; try { raw = raw || (f.handle && await f.handle.getFile()); } catch (e) { /* bỏ qua */ }
     if (!raw || S.files[S.idx] !== f) return;
     const g = document.createElement('div'); g.className = 'grp'; g.textContent = 'Tệp'; dl.appendChild(g);
-    [['Tên', f.name], ['Loại', raw.type || (/\.([a-z0-9]+)$/i.exec(f.name) || [])[1]?.toUpperCase()], ['Dung lượng', fmtSize(raw.size)], ['Ngày sửa đổi', raw.lastModified ? new Date(raw.lastModified).toLocaleString(I18N.locale) : ''], ['Tình trạng', 'Không thể đọc nội dung ảnh']]
+    [['Tên', f.name], ['Loại', raw.type || (/\.([a-z0-9]+)$/i.exec(f.name) || [])[1]?.toUpperCase()], ['Dung lượng', fmtSize(raw.size)], ['Ngày sửa đổi', raw.lastModified ? new Date(raw.lastModified).toLocaleString(I18N.locale) : ''], ['Tình trạng', isVidName(f.name) ? 'Tệp video (mở bằng Media Player để phát)' : 'Không thể đọc nội dung ảnh']]
       .forEach(([t, v]) => { if (!v) return; const x = document.createElement('dt'), y = document.createElement('dd'); x.textContent = t; y.textContent = v; dl.append(x, y); });
+    appendMetaInfo(dl, S.exif);
     return;
   }
   const file = f && f.file;
@@ -1862,16 +2050,7 @@ async function updateInfo() {
   row('Dung lượng', fmtSize(file.size));
   row('Ngày sửa đổi', file.lastModified ? new Date(file.lastModified).toLocaleString(I18N.locale) : '');
   row('Kích thước', `${S.iw} × ${S.ih} px`);
-  const x = S.exif;
-  if (x) {
-    grp('Máy ảnh');
-    row('Hãng', x.make); row('Kiểu máy', x.model); row('Ống kính', x.lens);
-    row('Khẩu độ', x.fnum ? 'ƒ/' + (+x.fnum.toFixed(1)) : '');
-    row('Tốc độ màn trập', x.exposure ? (x.exposure < 1 ? `1/${Math.round(1 / x.exposure)} giây` : `${x.exposure} giây`) : '');
-    row('ISO', x.iso);
-    row('Tiêu cự', x.focal ? Math.round(x.focal) + ' mm' : '');
-    row('Ngày chụp', x.date ? x.date.replace(/^(\d{4}):(\d{2}):(\d{2})/, '$1-$2-$3') : '');
-  }
+  appendMetaInfo(dl, S.exif);
 }
 
 /* ============================================================
