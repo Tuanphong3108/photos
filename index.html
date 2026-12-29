@@ -15,6 +15,7 @@
 <link rel="preload" href="fonts/gsf-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
 <script src="i18n.js"></script>
+<script src="loading-screen/m3e-loader.js"></script>
 <script type="module" src="vendor/mwc.js"></script>
 <script type="module" src="app.js"></script>
 </head>
@@ -129,7 +130,7 @@
           <md-filled-tonal-button id="btnGalOpen"><md-icon slot="icon" data-i="add_photo_alternate"></md-icon>Mở ảnh</md-filled-tonal-button>
         </div>
       </div>
-      <div class="center-msg" id="galLoad" hidden><md-circular-progress indeterminate aria-label="Đang quét thư mục"></md-circular-progress></div>
+      <div class="center-msg" id="galLoad" hidden><m3e-loader aria-label="Đang quét thư mục"></m3e-loader></div>
     </section>
     <div id="galScroll" aria-hidden="true"><div id="galThumb"><div id="galBubble"></div></div></div>
     <section id="stage">
@@ -157,7 +158,7 @@
       </div>
 
       <!-- Đang tải -->
-      <div class="center-msg" id="loading"><md-circular-progress indeterminate aria-label="Đang tải"></md-circular-progress></div>
+      <div class="center-msg" id="loading"><m3e-loader aria-label="Đang tải"></m3e-loader></div>
 
       <!-- Lỗi -->
       <div class="center-msg" id="error">

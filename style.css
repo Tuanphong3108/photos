@@ -236,7 +236,7 @@ md-menu { min-width: 264px; }
 md-menu-item { --md-menu-item-one-line-container-height: 44px; white-space: nowrap; }
 .kbd { color: var(--md-sys-color-on-surface-variant); font-size: 13px; margin-left: 28px; }
 
-md-circular-progress { --md-circular-progress-size: 56px; --md-circular-progress-active-indicator-width: 10; }
+m3e-loader { --m3e-size: 56px; }
 
 md-outlined-text-field {
   --md-outlined-text-field-container-shape: var(--r-m);
